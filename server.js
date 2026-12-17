@@ -4,7 +4,17 @@ const fs = require('fs');
 const os = require('os');
 const { spawn, execFile } = require('child_process');
 
+const { rateLimit } = require('express-rate-limit');
+const { randomUUID } = require('node:crypto');
 const app = express();
+const limits = {
+  windowMs: 60000,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Too many requests. Try again in a minute.' }
+};
+const infoLimit = rateLimit({ ...limits, limit: 15 });
+const downloadLimit = rateLimit({ ...limits, limit: 5 });
 const PORT = 4000;
 
 // Middleware
@@ -13,13 +23,21 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-function extractVideoId(url) {
-  const match = url.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
-  return match ? match[1] : null;
-}
-
-function isValidYouTubeUrl(url) {
-  return extractVideoId(url) !== null;
+function extractVideoId(value) {
+  if (typeof value !== 'string' || value.length > 2048) return null;
+  try {
+    const u = new URL(value);
+    if (!['https:', 'http:'].includes(u.protocol) || u.username || u.password || u.port) return null;
+    let id;
+    if (u.hostname === 'youtu.be') id = u.pathname.slice(1);
+    else if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'].includes(u.hostname)) {
+      id = u.pathname === '/watch' ? u.searchParams.get('v')
+        : u.pathname.match(/^\/(?:shorts|embed)\/([\w-]{11})\/?$/)?.[1];
+    }
+    return id && /^[\w-]{11}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
 }
 
 function sanitizeFilename(name) {
@@ -62,9 +80,10 @@ app.get('/api/cookies-status', (req, res) => {
 
 // ── GET /api/info ────────────────────────────────────────────────────────────
 
-app.get('/api/info', async (req, res) => {
-  const { url } = req.query;
-  if (!url || !isValidYouTubeUrl(url)) {
+app.get('/api/info', infoLimit, async (req, res) => {
+  const id = extractVideoId(req.query.url);
+  const url = 'https://www.youtube.com/watch?v=' + id;
+  if (!id) {
     return res.status(400).json({ error: 'Please provide a valid YouTube URL.' });
   }
 
@@ -73,8 +92,9 @@ app.get('/api/info', async (req, res) => {
     // which currently picks android_vr and returns ALL formats (144p–4K)
     const buildInfoArgs = (useCookies) => {
       const a = [
-        '--no-check-certificates',
+        '--ignore-config',
         '--no-warnings',
+        '--no-playlist',
         '--dump-single-json',
         '--skip-download',
       ];
@@ -184,16 +204,22 @@ app.get('/api/info', async (req, res) => {
 
 // ── GET /api/download ────────────────────────────────────────────────────────
 
-app.get('/api/download', async (req, res) => {
-  const { url, format_id } = req.query;
-  if (!url || !isValidYouTubeUrl(url)) {
+app.get('/api/download', downloadLimit, async (req, res) => {
+  const id = extractVideoId(req.query.url);
+  const { format_id } = req.query;
+  if (format_id !== undefined && (typeof format_id !== 'string' ||
+      !/^(?:bestvideo\+bestaudio\/best|[\w-]{1,64}(?:\+bestaudio)?)$/.test(format_id))) {
+    return res.status(400).json({ error: 'Invalid format.' });
+  }
+  const url = 'https://www.youtube.com/watch?v=' + id;
+  if (!id) {
     return res.status(400).json({ error: 'Invalid URL.' });
   }
 
   try {
     // ── Fetch title for the download filename ──
     const buildInfoArgs = (useCookies) => {
-      const a = ['--no-check-certificates', '--no-warnings', '--dump-single-json', '--skip-download'];
+      const a = ['--ignore-config', '--no-warnings', '--no-playlist', '--dump-single-json', '--skip-download'];
       if (useCookies) a.push('--cookies', cookiesPath());
       a.push(url);
       return a;
@@ -218,10 +244,10 @@ app.get('/api/download', async (req, res) => {
     const isAudio = format_id === 'bestaudio';
     const ext = isAudio ? 'mp3' : 'mp4';
 
-    const tempFilePath = path.join(os.tmpdir(), `vishants_yt_${Date.now()}.${ext}`);
+    const tempFilePath = path.join(os.tmpdir(), `vishants_yt_${randomUUID()}.${ext}`);
 
     // ── Build download args — again NO --extractor-args ──
-    const args = ['--no-check-certificates', '--no-warnings'];
+    const args = ['--ignore-config', '--no-warnings', '--no-playlist'];
     if (useCookies) args.push('--cookies', cookiesPath());
     args.push(url, '-o', tempFilePath);
 
@@ -234,7 +260,7 @@ app.get('/api/download', async (req, res) => {
     }
 
     const ytdlpBin = getYtDlpPath();
-    const subprocess = spawn(ytdlpBin, args);
+    const subprocess = spawn(ytdlpBin, args, { timeout: 300000, stdio: ['ignore', 'ignore', 'pipe'] });
     let stderrData = '';
     subprocess.stderr?.on('data', (c) => { stderrData += c.toString(); });
 
@@ -244,6 +270,11 @@ app.get('/api/download', async (req, res) => {
         res.setHeader('Content-Disposition', `attachment; filename="video.${ext}"; filename*=UTF-8''${encodedTitle}`);
         res.setHeader('Content-Type', isAudio ? 'audio/mpeg' : 'video/mp4');
         const fileStream = fs.createReadStream(tempFilePath);
+        fileStream.on('error', () => {
+          if (res.headersSent) return res.destroy();
+          res.removeHeader('Content-Disposition');
+          res.status(500).type('json').json({ error: 'Download failed.' });
+        });
         fileStream.pipe(res);
         fileStream.on('close', () => fs.unlink(tempFilePath, () => {}));
       } else {
@@ -257,7 +288,8 @@ app.get('/api/download', async (req, res) => {
       if (!res.headersSent) res.status(500).json({ error: 'Download failed.' });
     });
 
-    req.on('close', () => {
+    res.on('close', () => {
+      if (res.writableFinished) return;
       subprocess.kill('SIGTERM');
       setTimeout(() => fs.unlink(tempFilePath, () => {}), 5000);
     });
@@ -269,6 +301,7 @@ app.get('/api/download', async (req, res) => {
 
 // ── Start Server ─────────────────────────────────────────────────────────────
 
-app.listen(PORT, () => {
+module.exports = app;
+if (require.main === module) app.listen(PORT, () => {
   console.log(`\n  🚀 Vishant's YT Downloader running at http://localhost:${PORT}\n`);
 });
